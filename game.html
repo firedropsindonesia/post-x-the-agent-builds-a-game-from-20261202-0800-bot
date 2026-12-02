@@ -1,0 +1,416 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Moonlight Moths — a tiny browser game built from one prompt</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #070b1e; height: 100%; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; font-family: system-ui, sans-serif; }
+  #wrap { position: relative; }
+  canvas { display: block; background: #0a1030; border-radius: 12px;
+           box-shadow: 0 0 60px rgba(120, 140, 255, .25); touch-action: none; }
+  #hint { position: absolute; left: 0; right: 0; bottom: -28px; text-align: center;
+          color: #8fa0d8; font-size: 13px; letter-spacing: .04em; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="540" height="960"></canvas>
+  <div id="hint">move with mouse, touch, or arrow keys &mdash; catch moths in the lantern light</div>
+</div>
+<script>
+'use strict';
+/*
+ * MOONLIGHT MOTHS — a tiny browser game.
+ * You are the lantern keeper on a moonlit hill. Moths drift down out of the
+ * night, drawn to your lantern's glow. Slide the lantern to catch them in
+ * its light and bank them in the jar. Bats swoop through the dark: if one
+ * crosses your light it scares the moths off and costs you a life.
+ * Three lives. Catch streaks build a combo. How many moths can you jar
+ * before the night is over?
+ */
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = 540, H = 960;
+
+// ---- game state ------------------------------------------------------------
+const state = {
+  mode: 'title',          // 'title' | 'playing' | 'over'
+  score: 0,
+  jarred: 0,
+  combo: 0,
+  bestCombo: 0,
+  lives: 3,
+  time: 0,
+  spawnTimer: 0,
+  batTimer: 5,
+  flash: 0,               // red flash after a bat hit
+  lantern: { x: W / 2, y: 830, tx: W / 2 },
+  moths: [],
+  bats: [],
+  sparks: [],             // catch particles
+  stars: [],
+};
+
+const GLOW_R = 175;       // lantern glow radius: moths inside are pulled in
+const CATCH_R = 36;       // moth caught this close to the lantern flame
+const LANTERN_Y = 830;
+const GROUND_Y = 930;
+
+// ---- helpers ----------------------------------------------------------------
+function rand(a, b) { return a + Math.random() * (b - a); }
+function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+
+// pre-scatter stars once
+for (let i = 0; i < 90; i++) {
+  state.stars.push({ x: rand(0, W), y: rand(0, 620), r: rand(0.6, 2.0), tw: rand(0, Math.PI * 2) });
+}
+
+function spawnMoth() {
+  state.moths.push({
+    x: rand(30, W - 30), y: -20,
+    vy: rand(38, 68),            // slow drift downward
+    phase: rand(0, Math.PI * 2), // wing + wobble phase
+    wobble: rand(18, 42),
+    size: rand(7, 11),
+    hue: Math.random() < 0.25 ? 'gold' : 'pale',
+    scared: 0,                   // >0 while fleeing a bat
+  });
+}
+
+function spawnBat() {
+  const fromLeft = Math.random() < 0.5;
+  state.bats.push({
+    x: fromLeft ? -40 : W + 40,
+    y: rand(260, 620),
+    vx: (fromLeft ? 1 : -1) * rand(150, 210),
+    phase: rand(0, Math.PI * 2),
+    size: rand(15, 19),
+  });
+}
+
+function burst(x, y, color) {
+  for (let i = 0; i < 10; i++) {
+    const a = rand(0, Math.PI * 2), s = rand(30, 120);
+    state.sparks.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 30, life: 0.6, color });
+  }
+}
+
+// ---- input ------------------------------------------------------------------
+function pointerX(clientX) {
+  const r = canvas.getBoundingClientRect();
+  return (clientX - r.left) * (W / r.width);
+}
+canvas.addEventListener('pointermove', (e) => { state.lantern.tx = clamp(pointerX(e.clientX), 40, W - 40); });
+canvas.addEventListener('pointerdown', (e) => {
+  state.lantern.tx = clamp(pointerX(e.clientX), 40, W - 40);
+  if (state.mode !== 'playing') startGame();
+});
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowLeft')  state.lantern.tx = clamp(state.lantern.tx - 46, 40, W - 40);
+  if (e.key === 'ArrowRight') state.lantern.tx = clamp(state.lantern.tx + 46, 40, W - 40);
+  if ((e.key === ' ' || e.key === 'Enter') && state.mode !== 'playing') startGame();
+});
+
+function startGame() {
+  state.mode = 'playing';
+  state.score = 0; state.jarred = 0; state.combo = 0; state.bestCombo = 0;
+  state.lives = 3; state.time = 0; state.spawnTimer = 0; state.batTimer = 5;
+  state.moths = []; state.bats = []; state.sparks = [];
+}
+
+function loseLife() {
+  state.lives -= 1;
+  state.combo = 0;
+  state.flash = 0.5;
+  if (state.lives <= 0) state.mode = 'over';
+}
+
+// ---- update -----------------------------------------------------------------
+function update(dt) {
+  state.time += dt;
+  if (state.flash > 0) state.flash -= dt;
+
+  // lantern glides toward its target
+  const l = state.lantern;
+  l.x += (l.tx - l.x) * Math.min(1, dt * 10);
+
+  if (state.mode !== 'playing') return;
+
+  // spawn moths, faster as the night goes on
+  state.spawnTimer -= dt;
+  if (state.spawnTimer <= 0) {
+    spawnMoth();
+    state.spawnTimer = Math.max(0.45, 0.95 - state.time * 0.004);
+  }
+  // bats arrive on a timer
+  state.batTimer -= dt;
+  if (state.batTimer <= 0) { spawnBat(); state.batTimer = rand(5, 8); }
+
+  // moths: drift, wobble, get pulled into the glow, get caught, or escape
+  for (let i = state.moths.length - 1; i >= 0; i--) {
+    const m = state.moths[i];
+    m.phase += dt * 10;
+    const dx = l.x - m.x, dy = l.y - m.y;
+    const d = Math.hypot(dx, dy);
+    if (m.scared > 0) {
+      m.scared -= dt;
+      m.y -= 90 * dt;                    // flee upward, away from the bat
+      m.x += Math.sin(m.phase) * 60 * dt;
+    } else if (d < GLOW_R) {
+      m.x += (dx / d) * 150 * dt;        // drawn toward the flame
+      m.y += (dy / d) * 150 * dt;
+    } else {
+      m.y += m.vy * dt;                  // slow fall
+      m.x += Math.sin(m.phase * 0.6) * m.wobble * dt;
+    }
+    if (d < CATCH_R) {
+      state.moths.splice(i, 1);
+      state.score += 1 + Math.floor(state.combo / 5); // streak bonus
+      state.jarred += 1;
+      state.combo += 1;
+      state.bestCombo = Math.max(state.bestCombo, state.combo);
+      burst(m.x, m.y, '#ffd97a');
+      continue;
+    }
+    if (m.y > GROUND_Y) {                // reached the grass: escaped
+      state.moths.splice(i, 1);
+      state.combo = 0;
+    }
+  }
+
+  // bats: sweep across, scare moths, and bite the lantern
+  for (let i = state.bats.length - 1; i >= 0; i--) {
+    const b = state.bats[i];
+    b.phase += dt * 12;
+    b.x += b.vx * dt;
+    b.y += Math.sin(b.phase * 0.5) * 26 * dt;
+    for (const m of state.moths) {
+      if (Math.hypot(m.x - b.x, m.y - b.y) < 110) m.scared = 1.2;
+    }
+    if (Math.hypot(b.x - l.x, b.y - l.y) < 58) {
+      state.bats.splice(i, 1);
+      burst(l.x, l.y - 20, '#ff5a6e');
+      loseLife();
+      continue;
+    }
+    if (b.x < -60 || b.x > W + 60) state.bats.splice(i, 1);
+  }
+
+  // catch particles fade
+  for (let i = state.sparks.length - 1; i >= 0; i--) {
+    const s = state.sparks[i];
+    s.life -= dt;
+    s.x += s.vx * dt; s.y += s.vy * dt; s.vy += 160 * dt;
+    if (s.life <= 0) state.sparks.splice(i, 1);
+  }
+}
+
+// ---- draw -------------------------------------------------------------------
+function drawSky() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#070b1e');
+  g.addColorStop(0.55, '#101a45');
+  g.addColorStop(1, '#1d2a55');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  // twinkling stars
+  for (const s of state.stars) {
+    ctx.globalAlpha = 0.35 + 0.65 * Math.abs(Math.sin(state.time * 1.5 + s.tw));
+    ctx.fillStyle = '#dfe6ff';
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // moon
+  ctx.fillStyle = '#f4ead0';
+  ctx.beginPath(); ctx.arc(430, 110, 46, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(210,190,150,0.5)';
+  ctx.beginPath(); ctx.arc(416, 100, 9, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(444, 124, 6, 0, Math.PI * 2); ctx.fill();
+
+  // hill silhouette
+  ctx.fillStyle = '#0a0f2a';
+  ctx.beginPath();
+  ctx.moveTo(0, H);
+  ctx.lineTo(0, 880);
+  ctx.quadraticCurveTo(180, 830, 320, 872);
+  ctx.quadraticCurveTo(450, 905, W, 868);
+  ctx.lineTo(W, H);
+  ctx.closePath(); ctx.fill();
+}
+
+function drawLantern() {
+  const l = state.lantern;
+  // glow
+  const g = ctx.createRadialGradient(l.x, l.y - 18, 8, l.x, l.y - 18, GLOW_R);
+  g.addColorStop(0, 'rgba(255, 214, 120, 0.55)');
+  g.addColorStop(0.5, 'rgba(255, 190, 90, 0.18)');
+  g.addColorStop(1, 'rgba(255, 190, 90, 0)');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(l.x, l.y - 18, GLOW_R, 0, Math.PI * 2); ctx.fill();
+
+  // post + lantern body
+  ctx.strokeStyle = '#3a2c18'; ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.moveTo(l.x, l.y + 26); ctx.lineTo(l.x, l.y - 46); ctx.stroke();
+  ctx.fillStyle = '#2c2113';
+  ctx.fillRect(l.x - 22, l.y - 52, 44, 8);           // cap
+  ctx.fillStyle = '#ffd97a';
+  ctx.beginPath();                                   // flame glass
+  ctx.moveTo(l.x - 16, l.y - 44); ctx.lineTo(l.x + 16, l.y - 44);
+  ctx.lineTo(l.x + 11, l.y - 6); ctx.lineTo(l.x - 11, l.y - 6);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#fff3c4';
+  ctx.beginPath(); ctx.arc(l.x, l.y - 25, 7 + Math.sin(state.time * 6) * 1.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#2c2113';
+  ctx.fillRect(l.x - 18, l.y - 8, 36, 6);            // base
+}
+
+function drawMoth(m) {
+  const flap = Math.sin(m.phase) * 0.9;
+  const col = m.hue === 'gold' ? '#ffd97a' : '#e8ecff';
+  ctx.save();
+  ctx.translate(m.x, m.y);
+  ctx.rotate(Math.sin(m.phase * 0.6) * 0.3);
+  ctx.fillStyle = col;
+  for (const side of [-1, 1]) {                     // two wings
+    ctx.save();
+    ctx.rotate(side * (0.5 + flap * 0.45));
+    ctx.beginPath();
+    ctx.ellipse(side * m.size * 0.7, 0, m.size, m.size * 0.55, side * 0.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+  ctx.fillStyle = '#2a2118';                        // body
+  ctx.beginPath(); ctx.ellipse(0, 0, 2.4, m.size * 0.7, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function drawBat(b) {
+  const flap = Math.sin(b.phase);
+  ctx.save();
+  ctx.translate(b.x, b.y);
+  ctx.fillStyle = '#1c1420';
+  ctx.beginPath(); ctx.ellipse(0, 0, b.size, b.size * 0.45, 0, 0, Math.PI * 2); ctx.fill();
+  for (const side of [-1, 1]) {                     // wings
+    ctx.save();
+    ctx.rotate(side * flap * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(side * b.size * 2.1, -b.size * 0.9);
+    ctx.lineTo(side * b.size * 1.3, b.size * 0.4);
+    ctx.closePath(); ctx.fill();
+    ctx.restore();
+  }
+  ctx.fillStyle = '#ff5a6e';                        // eyes
+  ctx.beginPath(); ctx.arc(-4, -2, 1.8, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(4, -2, 1.8, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function drawHUD() {
+  ctx.fillStyle = 'rgba(7, 11, 30, 0.55)';
+  ctx.fillRect(0, 0, W, 74);
+  ctx.fillStyle = '#ffd97a';
+  ctx.font = '700 34px system-ui, sans-serif';
+  ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText('★ ' + state.score, 18, 38);
+  ctx.fillStyle = '#e8ecff';
+  ctx.font = '600 20px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(state.combo > 1 ? 'COMBO ×' + state.combo : 'MOONLIGHT MOTHS', W / 2, 38);
+  ctx.textAlign = 'right';
+  ctx.fillStyle = state.lives > 1 ? '#ff8fa3' : '#ff5a6e';
+  ctx.font = '700 26px system-ui, sans-serif';
+  ctx.fillText('♥'.repeat(Math.max(0, state.lives)) + '♡'.repeat(Math.max(0, 3 - state.lives)), W - 18, 38);
+
+  // jar counter at the lantern's foot
+  ctx.fillStyle = 'rgba(7, 11, 30, 0.55)';
+  ctx.fillRect(14, H - 56, 132, 40);
+  ctx.fillStyle = '#cfe0ff';
+  ctx.font = '600 20px system-ui, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('🫙 jarred: ' + state.jarred, 24, H - 35);
+}
+
+function drawTitle() {
+  ctx.fillStyle = 'rgba(7, 11, 30, 0.62)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffd97a';
+  ctx.font = '800 58px system-ui, sans-serif';
+  ctx.fillText('MOONLIGHT', W / 2, 330);
+  ctx.fillText('MOTHS', W / 2, 396);
+  ctx.fillStyle = '#e8ecff';
+  ctx.font = '400 22px system-ui, sans-serif';
+  ctx.fillText('one prompt. one lantern.', W / 2, 452);
+  ctx.fillText('catch the moths, dodge the bats.', W / 2, 486);
+  ctx.fillStyle = '#ffd97a';
+  ctx.font = '700 26px system-ui, sans-serif';
+  ctx.fillText('▶  TAP TO PLAY', W / 2, 580);
+  ctx.fillStyle = '#8fa0d8';
+  ctx.font = '400 18px system-ui, sans-serif';
+  ctx.fillText('built by an AI agent from a single prompt', W / 2, 640);
+}
+
+function drawGameOver() {
+  ctx.fillStyle = 'rgba(7, 11, 30, 0.72)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffd97a';
+  ctx.font = '800 44px system-ui, sans-serif';
+  ctx.fillText('THE NIGHT ENDS', W / 2, 380);
+  ctx.fillStyle = '#e8ecff';
+  ctx.font = '400 26px system-ui, sans-serif';
+  ctx.fillText('moths jarred: ' + state.jarred, W / 2, 448);
+  ctx.fillText('best combo: ×' + state.bestCombo, W / 2, 488);
+  ctx.fillStyle = '#ffd97a';
+  ctx.font = '700 26px system-ui, sans-serif';
+  ctx.fillText('▶  TAP TO PLAY AGAIN', W / 2, 580);
+}
+
+function draw() {
+  drawSky();
+  drawLantern();
+  for (const m of state.moths) drawMoth(m);
+  for (const b of state.bats) drawBat(b);
+  for (const s of state.sparks) {
+    ctx.globalAlpha = Math.max(0, s.life / 0.6);
+    ctx.fillStyle = s.color;
+    ctx.beginPath(); ctx.arc(s.x, s.y, 3, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  drawHUD();
+  if (state.mode === 'title') drawTitle();
+  if (state.mode === 'over') drawGameOver();
+  if (state.flash > 0) {
+    ctx.fillStyle = `rgba(255, 60, 90, ${state.flash * 0.5})`;
+    ctx.fillRect(0, 0, W, H);
+  }
+}
+
+// ---- main loop ---------------------------------------------------------------
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+
+// fit the canvas to the viewport height, keep aspect
+function fit() {
+  const scale = Math.min(window.innerHeight / H, window.innerWidth / W, 1.1);
+  canvas.style.width = (W * scale) + 'px';
+  canvas.style.height = (H * scale) + 'px';
+}
+window.addEventListener('resize', fit);
+fit();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
