@@ -71,7 +71,9 @@ for (let i = 0; i < 90; i++) {
 function spawnMoth() {
   state.moths.push({
     x: rand(30, W - 30), y: -20,
-    vy: rand(38, 68),            // slow drift downward
+    vy: rand(30, 55),            // slower drift downward: the old 38–68 range
+                                 // let moths outrun the lantern's glide, so
+                                 // catches felt luck-based, not skill-based
     phase: rand(0, Math.PI * 2), // wing + wobble phase
     wobble: rand(18, 42),
     size: rand(7, 11),
@@ -139,15 +141,18 @@ function update(dt) {
 
   if (state.mode !== 'playing') return;
 
-  // spawn moths, faster as the night goes on
+  // spawn moths, faster as the night goes on — but gentler than before:
+  // the old 0.45s floor flooded the screen faster than the lantern could
+  // glide across it, and bats arrived with only 5s warning, so the floor
+  // is now 0.55s and bats wait 6–9s between swoops.
   state.spawnTimer -= dt;
   if (state.spawnTimer <= 0) {
     spawnMoth();
-    state.spawnTimer = Math.max(0.45, 0.95 - state.time * 0.004);
+    state.spawnTimer = Math.max(0.55, 1.05 - state.time * 0.004);
   }
   // bats arrive on a timer
   state.batTimer -= dt;
-  if (state.batTimer <= 0) { spawnBat(); state.batTimer = rand(5, 8); }
+  if (state.batTimer <= 0) { spawnBat(); state.batTimer = rand(6, 9); }
 
   // moths: drift, wobble, get pulled into the glow, get caught, or escape
   for (let i = state.moths.length - 1; i >= 0; i--) {
